@@ -12900,46 +12900,93 @@ ${text}` : text), !existing.diffLines && text && (existing.diffLines = parseDiff
       }
   }
   function createStatusFeed(options) {
-    let listeners = /* @__PURE__ */ new Set(), pollIntervalMs = options.pollIntervalMs ?? 1500, openTimeoutMs = options.openTimeoutMs ?? 4e3, createSource2 = options.createSource ?? ((url) => new EventSource(url)), status, source, openTimer, pollTimer, publish = (next) => {
+    let listeners = /* @__PURE__ */ new Set(), pollIntervalMs = options.pollIntervalMs ?? 1500, openTimeoutMs = options.openTimeoutMs ?? 4e3, createSource2 = options.createSource ?? ((url) => new EventSource(url)), status, source, openTimer, pollTimer, generation = 0, running = !1, stopSharing, publish = (next) => {
       status = next;
       for (let listener of [...listeners]) listener(next);
-    }, teardown = () => {
-      openTimer !== void 0 && (clearTimeout(openTimer), openTimer = void 0), pollTimer !== void 0 && (clearInterval(pollTimer), pollTimer = void 0), source?.close(), source = void 0;
-    }, poll = () => {
+    }, stopSource = () => {
+      generation++, openTimer !== void 0 && (clearTimeout(openTimer), openTimer = void 0), pollTimer !== void 0 && (clearInterval(pollTimer), pollTimer = void 0), source?.close(), source = void 0;
+    }, poll = (emit) => {
+      let current = generation;
       options.readStatus().then((next) => {
-        pollTimer !== void 0 && publish(next);
+        current === generation && pollTimer !== void 0 && emit(next);
       }).catch(() => {
       });
-    }, fallbackToPolling = (reason) => {
-      pollTimer !== void 0 || listeners.size === 0 || (openTimer !== void 0 && (clearTimeout(openTimer), openTimer = void 0), source?.close(), source = void 0, options.onFallback?.(reason), poll(), pollTimer = setInterval(poll, pollIntervalMs));
-    }, openStream = () => {
+    }, fallbackToPolling = (reason, emit) => {
+      pollTimer !== void 0 || listeners.size === 0 || (openTimer !== void 0 && (clearTimeout(openTimer), openTimer = void 0), source?.close(), source = void 0, options.onFallback?.(reason), pollTimer = setInterval(() => poll(emit), pollIntervalMs), poll(emit));
+    }, openStream = (emit) => {
       let opened;
       try {
         opened = createSource2(options.url);
       } catch {
-        fallbackToPolling("unsupported");
+        fallbackToPolling("unsupported", emit);
         return;
       }
       source = opened;
       let received = !1;
       openTimer = setTimeout(() => {
-        received || fallbackToPolling("silent");
+        received || fallbackToPolling("silent", emit);
       }, openTimeoutMs), opened.onmessage = (event) => {
-        received = !0, openTimer !== void 0 && (clearTimeout(openTimer), openTimer = void 0);
+        if (source !== opened) return;
         let next = parseStatus(event.data);
-        next !== void 0 && publish(next);
+        next !== void 0 && (received = !0, openTimer !== void 0 && (clearTimeout(openTimer), openTimer = void 0), emit(next));
       }, opened.onerror = () => {
-        opened.readyState === 2 && fallbackToPolling("unavailable");
+        source === opened && opened.readyState === 2 && fallbackToPolling("unavailable", emit);
       };
+    }, resume = () => {
+      running || listeners.size === 0 || (running = !0, !(options.shareAcrossTabs && (stopSharing = shareHostStatus(options.url, options.readStatus, publish, openStream), stopSharing !== void 0)) && openStream(publish));
+    }, suspend = () => {
+      running && (running = !1, stopSource(), stopSharing?.(), stopSharing = void 0);
+    }, page2 = globalThis.window, document2 = globalThis.document, teardown = () => {
+      page2?.removeEventListener("pagehide", suspend), page2?.removeEventListener("pageshow", resume), document2?.removeEventListener?.("freeze", suspend), document2?.removeEventListener?.("resume", resume), suspend();
     };
     return {
       getSnapshot: () => status,
-      subscribe: (listener) => (listeners.add(listener), status !== void 0 && listener(status), listeners.size === 1 && openStream(), () => {
+      subscribe: (listener) => (listeners.add(listener), status !== void 0 && listener(status), listeners.size === 1 && (page2?.addEventListener("pagehide", suspend), page2?.addEventListener("pageshow", resume), document2?.addEventListener?.("freeze", suspend), document2?.addEventListener?.("resume", resume), resume()), () => {
         listeners.delete(listener), listeners.size === 0 && teardown();
       }),
       close: () => {
         listeners.clear(), teardown();
       }
+    };
+  }
+  function shareHostStatus(url, readStatus, publish, openStream) {
+    let locks = globalThis.navigator?.locks, base = globalThis.document?.baseURI;
+    if (!locks || !base || typeof BroadcastChannel != "function") return;
+    let key, channel;
+    try {
+      let endpoint = new URL(url, base);
+      if (endpoint.origin === "null" || endpoint.origin !== new URL(base).origin) return;
+      key = `ds-harness-remote:host-status:${endpoint.pathname}`, channel = new BroadcastChannel(key);
+    } catch {
+      return;
+    }
+    let queued = new AbortController(), release, lease = new Promise((resolve) => {
+      release = resolve;
+    }), leader = !1, reading = !1, pending = !1, following = () => !queued.signal.aborted && !leader, refresh = async () => {
+      if (pending = !0, !reading) {
+        reading = !0;
+        try {
+          for (; pending && following(); ) {
+            pending = !1;
+            let next = await readStatus().catch(() => {
+            });
+            next !== void 0 && following() && publish(next);
+          }
+        } finally {
+          reading = !1;
+        }
+      }
+    };
+    return channel.onmessage = (event) => {
+      event.data === "refresh" && refresh();
+    }, locks.request(key, { signal: queued.signal }, async () => {
+      queued.signal.aborted || (leader = !0, openStream((next) => {
+        queued.signal.aborted || channel.postMessage("refresh"), publish(next);
+      }), await lease);
+    }).catch(() => {
+      queued.signal.aborted || (leader = !0, channel.close(), openStream(publish));
+    }), refresh(), () => {
+      queued.abort(), channel.close(), release();
     };
   }
 
@@ -24353,6 +24400,7 @@ ${block}` : block, m.emit(), requestAnimationFrame(() => composerTextareaRef.cur
         } } : createStatusFeed({
           url: STATUS_STREAM_PATH.slice(1),
           readStatus: () => control("status"),
+          shareAcrossTabs: !0,
           onFallback: (reason) => {
             console.warn("ds-harness-remote: status event stream unavailable, polling status instead:", reason);
           }

@@ -20,8 +20,10 @@ export type StatusStreamFallback = 'unsupported' | 'unavailable' | 'silent'
 export interface StatusStreamOptions<T> {
   /** Document-relative or absolute URL of the Host status event stream. */
   url: string
-  /** Unary status read used by the fallback path, and by no other path. */
+  /** Authenticated unary lookup for polling and tabs that share the stream. */
   readStatus: () => Promise<T>
+  /** Share the loopback Host status stream with same-origin tabs. */
+  shareAcrossTabs?: boolean
   /** EventSource factory; tests supply a scripted source. */
   createSource?: (url: string) => StatusStreamSource
   pollIntervalMs?: number
@@ -75,13 +77,17 @@ export function createStatusFeed<T>(options: StatusStreamOptions<T>): StatusFeed
   let source: StatusStreamSource | undefined
   let openTimer: ReturnType<typeof setTimeout> | undefined
   let pollTimer: ReturnType<typeof setInterval> | undefined
+  let generation = 0
+  let running = false
+  let stopSharing: (() => void) | undefined
 
   const publish = (next: T): void => {
     status = next
     for (const listener of [...listeners]) listener(next)
   }
 
-  const teardown = (): void => {
+  const stopSource = (): void => {
+    generation++
     if (openTimer !== undefined) {
       clearTimeout(openTimer)
       openTimer = undefined
@@ -94,14 +100,15 @@ export function createStatusFeed<T>(options: StatusStreamOptions<T>): StatusFeed
     source = undefined
   }
 
-  const poll = (): void => {
+  const poll = (emit: (next: T) => void): void => {
+    const current = generation
     void options.readStatus().then(next => {
       // A read that lands after teardown must not resurrect the subscription.
-      if (pollTimer !== undefined) publish(next)
+      if (current === generation && pollTimer !== undefined) emit(next)
     }).catch(() => undefined)
   }
 
-  const fallbackToPolling = (reason: StatusStreamFallback): void => {
+  const fallbackToPolling = (reason: StatusStreamFallback, emit: (next: T) => void): void => {
     if (pollTimer !== undefined || listeners.size === 0) return
     if (openTimer !== undefined) {
       clearTimeout(openTimer)
@@ -110,41 +117,71 @@ export function createStatusFeed<T>(options: StatusStreamOptions<T>): StatusFeed
     source?.close()
     source = undefined
     options.onFallback?.(reason)
-    poll()
-    pollTimer = setInterval(poll, pollIntervalMs)
+    pollTimer = setInterval(() => poll(emit), pollIntervalMs)
+    poll(emit)
   }
 
-  const openStream = (): void => {
+  const openStream = (emit: (next: T) => void): void => {
     let opened: StatusStreamSource
     try {
       opened = createSource(options.url)
     } catch {
       // A carrier without EventSource support reports the same degradation as a
       // Host without the stream route.
-      fallbackToPolling('unsupported')
+      fallbackToPolling('unsupported', emit)
       return
     }
     source = opened
     let received = false
     openTimer = setTimeout(() => {
-      if (!received) fallbackToPolling('silent')
+      if (!received) fallbackToPolling('silent', emit)
     }, openTimeoutMs)
     opened.onmessage = event => {
+      if (source !== opened) return
+      const next = parseStatus<T>(event.data)
+      if (next === undefined) return
       received = true
       if (openTimer !== undefined) {
         clearTimeout(openTimer)
         openTimer = undefined
       }
-      const next = parseStatus<T>(event.data)
-      if (next !== undefined) publish(next)
+      emit(next)
     }
     opened.onerror = () => {
       // A permanent failure (a non-2xx response or a non-event-stream content
       // type) closes the source and never retries; a transient one stays
       // CONNECTING, and the browser's own reconnect delivers the current status
       // as the next first frame.
-      if (opened.readyState === SOURCE_CLOSED) fallbackToPolling('unavailable')
+      if (source === opened && opened.readyState === SOURCE_CLOSED) fallbackToPolling('unavailable', emit)
     }
+  }
+
+  const resume = (): void => {
+    if (running || listeners.size === 0) return
+    running = true
+    if (options.shareAcrossTabs) {
+      stopSharing = shareHostStatus(options.url, options.readStatus, publish, openStream)
+      if (stopSharing !== undefined) return
+    }
+    openStream(publish)
+  }
+
+  const suspend = (): void => {
+    if (!running) return
+    running = false
+    stopSource()
+    stopSharing?.()
+    stopSharing = undefined
+  }
+
+  const page = globalThis.window
+  const document = globalThis.document
+  const teardown = (): void => {
+    page?.removeEventListener('pagehide', suspend)
+    page?.removeEventListener('pageshow', resume)
+    document?.removeEventListener?.('freeze', suspend)
+    document?.removeEventListener?.('resume', resume)
+    suspend()
   }
 
   return {
@@ -152,7 +189,13 @@ export function createStatusFeed<T>(options: StatusStreamOptions<T>): StatusFeed
     subscribe: listener => {
       listeners.add(listener)
       if (status !== undefined) listener(status)
-      if (listeners.size === 1) openStream()
+      if (listeners.size === 1) {
+        page?.addEventListener('pagehide', suspend)
+        page?.addEventListener('pageshow', resume)
+        document?.addEventListener?.('freeze', suspend)
+        document?.addEventListener?.('resume', resume)
+        resume()
+      }
       return () => {
         listeners.delete(listener)
         if (listeners.size === 0) teardown()
@@ -162,5 +205,70 @@ export function createStatusFeed<T>(options: StatusStreamOptions<T>): StatusFeed
       listeners.clear()
       teardown()
     },
+  }
+}
+
+function shareHostStatus<T>(
+  url: string,
+  readStatus: () => Promise<T>,
+  publish: (next: T) => void,
+  openStream: (emit: (next: T) => void) => void,
+): (() => void) | undefined {
+  const locks = globalThis.navigator?.locks
+  const base = globalThis.document?.baseURI
+  if (!locks || !base || typeof BroadcastChannel !== 'function') return undefined
+
+  let key: string
+  let channel: BroadcastChannel
+  try {
+    const endpoint = new URL(url, base)
+    if (endpoint.origin === 'null' || endpoint.origin !== new URL(base).origin) return undefined
+    key = `ds-harness-remote:host-status:${endpoint.pathname}`
+    channel = new BroadcastChannel(key)
+  } catch {
+    return undefined
+  }
+  const queued = new AbortController()
+  let release!: () => void
+  const lease = new Promise<void>(resolve => { release = resolve })
+  let leader = false
+  let reading = false
+  let pending = false
+  const following = (): boolean => !queued.signal.aborted && !leader
+  const refresh = async (): Promise<void> => {
+    pending = true
+    if (reading) return
+    reading = true
+    try {
+      while (pending && following()) {
+        pending = false
+        const next = await readStatus().catch(() => undefined)
+        if (next !== undefined && following()) publish(next)
+      }
+    } finally {
+      reading = false
+    }
+  }
+  // 跨页只发送更新通知，状态仍由每个页面通过宿主鉴权后读取。
+  channel.onmessage = event => { if (event.data === 'refresh') void refresh() }
+  void locks.request(key, { signal: queued.signal }, async () => {
+    if (queued.signal.aborted) return
+    leader = true
+    openStream(next => {
+      if (!queued.signal.aborted) channel.postMessage('refresh')
+      publish(next)
+    })
+    await lease
+  }).catch(() => {
+    if (queued.signal.aborted) return
+    leader = true
+    channel.close()
+    openStream(publish)
+  })
+  void refresh()
+  return () => {
+    queued.abort()
+    channel.close()
+    release()
   }
 }

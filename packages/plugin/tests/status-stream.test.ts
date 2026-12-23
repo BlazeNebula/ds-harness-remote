@@ -13,10 +13,62 @@ const CONNECTING = 0
 
 const cleanupContract1 = () => {
   vi.useRealTimers()
+  vi.unstubAllGlobals()
 }
 afterEach(cleanupContract1)
 
 describe('browser status feed', () => {
+  it('keeps one Host stream across tabs and delivers the first frame after a close or reconnect', async () => {
+    const pending = new Map<string, Promise<unknown>>()
+    vi.stubGlobal('navigator', { locks: {
+      request: (key: string, { signal }: LockOptions, callback: () => Promise<void>) => {
+        const next = (pending.get(key) ?? Promise.resolve()).then(() => {
+          signal?.throwIfAborted()
+          return callback()
+        })
+        pending.set(key, next.catch(() => undefined))
+        return next
+      },
+    } })
+    vi.stubGlobal('document', { baseURI: 'http://127.0.0.1/dsh/' })
+    let status: FakeStatus = { mode: 'local', seq: 1 }
+    const tabs = Array.from({ length: 7 }, () => stubFeed(async () => status, {
+      shareAcrossTabs: true,
+    }))
+    const liveStreams = () => tabs.flatMap(tab => tab.sources.sources.filter(source => !source.closed))
+    try {
+      tabs.forEach(tab => tab.feed.subscribe(() => undefined))
+      await vi.waitFor(() => expect(liveStreams()).toHaveLength(1))
+      const [first] = liveStreams()
+      first!.message(JSON.stringify(status))
+      await vi.waitFor(() => tabs.forEach(tab => expect(tab.feed.getSnapshot()).toEqual(status)))
+
+      const holder = tabs.find(tab => tab.sources.sources.includes(first!))!
+      const follower = tabs.find(tab => tab !== holder)!
+      follower.feed.close()
+      const remaining = tabs.filter(tab => tab !== follower && tab !== holder)
+      status = { mode: 'remote', seq: 2 }
+      first!.message(JSON.stringify(status))
+      await vi.waitFor(() => [holder, ...remaining].forEach(tab => expect(tab.feed.getSnapshot()).toEqual(status)))
+      expect(liveStreams()).toEqual([first])
+
+      holder.feed.close()
+      await vi.waitFor(() => {
+        expect(liveStreams()).toHaveLength(1)
+        expect(liveStreams()[0]).not.toBe(first)
+      })
+      const [second] = liveStreams()
+      // 浏览器在连接中断后重用 EventSource，重连首帧应传到其余页面。
+      second!.fail(CONNECTING)
+      status = { mode: 'local', seq: 3 }
+      second!.message(JSON.stringify(status))
+      await vi.waitFor(() => remaining.forEach(tab => expect(tab.feed.getSnapshot()).toEqual(status)))
+      expect(liveStreams()).toEqual([second])
+    } finally {
+      tabs.forEach(tab => tab.feed.close())
+    }
+  })
+
   it('shares one status stream and replays it to late subscribers', async () => {
     await runScenarios(
       [

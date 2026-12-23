@@ -470,6 +470,7 @@ window.__ModuleLoader__.load({
         : createStatusFeed<RemoteStatus>({
           url: STATUS_STREAM_PATH.slice(1),
           readStatus: () => control<RemoteStatus>('status'),
+          shareAcrossTabs: true,
           onFallback: reason => {
             console.warn('ds-harness-remote: status event stream unavailable, polling status instead:', reason)
           },
